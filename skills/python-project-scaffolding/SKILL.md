@@ -115,13 +115,20 @@ Create the following layout:
 ├── .github/
 │   └── workflows/
 │       └── ci.yml
+├── formal/                # ALL formal verification lives here (Step 8)
+│   └── tla/
+│       ├── Syscalls.tla   # outcome model for every call mapped in model=
+│       └── _out/          # generated models + TLC state (gitignored)
 ├── tools/
-│   └── release.sh         # automated release workflow
+│   ├── release.sh         # automated release workflow
+│   └── tla_extract.py     # @tla.machine -> TLA+ extractor + TLC runner
 ├── src/
 │   └── <package_name>/
 │       ├── __init__.py     # exports version + public API
 │       ├── __main__.py    # CLI entry point (if CLI project)
 │       ├── py.typed       # type hints marker
+│       ├── core/
+│       │   └── tla.py     # @tla.machine markers (Step 8)
 │       └── <modules>.py
 └── tests/
     ├── __init__.py
@@ -428,7 +435,320 @@ python -c "import <package_name>; print(<package_name>.__version__)"
 
 ---
 
-### Step 8 — README.md
+### Step 8 — TLA+ Model Creation and Verification
+
+**Every formal-verification artifact lives under `formal/`.** TLA+ specs, TLC
+configs, generated models, Lean translations and checker output all go there.
+Nothing formal goes into `src/`, `tests/` or the repository root.
+
+```
+formal/
+└── tla/
+    ├── Syscalls.tla      # hand-written outcome model for every call mapped in model=
+    ├── <Model>.tla       # hand-written specs
+    ├── <Model>.cfg       # one TLC config per checked property set
+    ├── _out/             # generated <Class>.tla + .cfg + TLC states (gitignored)
+    └── lean/             # optional: a Lean translation of a checked model
+```
+
+`tools/tla_extract.py` bridges code and models: it reads a `@tla.machine`-annotated
+class, compiles it to a TLA+ module (CPS over the method ASTs), writes the module and
+its cfg, and runs TLC on every invariant. **Copy the scaffold shipped next to this
+SKILL.md (`tools/tla_extract.py`) into the project's `tools/`**, register each modeled
+class in its `MACHINES` dict, and keep its pipeline intact.
+
+#### 8.1 Marker module: `src/<package_name>/core/tla.py`
+
+Decorators only attach specs to the objects; the runtime cost is zero. The extractor
+discovers this module automatically (`<package>.core.tla`, else `<package>.tla`).
+
+```python
+"""Markers that tools/tla_extract.py turns into a TLA+ model."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TypeVar
+
+T = TypeVar("T")
+
+MACHINE_ATTR = "__tla_machine__"
+ENTRY_ATTR = "__tla_entry__"
+OPAQUE_ATTR = "__tla_opaque__"
+
+
+class Kind(Enum):
+    """Abstract type of a modeled field."""
+
+    BOOL = "bool"
+    INT = "int"      # bounded counter in 0..IntMax
+    STR = "str"      # TLA string; a havoc store draws from StrValues
+    HANDLE = "handle"  # opaque resource id (int), 0 = None
+
+
+class Init(Enum):
+    """Where the model's initial state comes from."""
+
+    RUN = "run"        # compile __init__
+    ASSUMED = "assumed"  # skip __init__; fields start at defaults plus `assume`
+
+
+class Phase(Enum):
+    """When the caller invokes an entry."""
+
+    SETUP = "setup"  # once, from Init after __init__
+    CALL = "call"    # any number of times after setup
+
+
+@dataclass(frozen=True)
+class MachineSpec:
+    """Model boundary of one class."""
+
+    state: dict[str, Kind]
+    invariants: dict[str, str] = field(default_factory=dict)
+    model: dict[str, object] = field(default_factory=dict)  # call text -> op or (op, Kind)
+    ignore: tuple[str, ...] = ()
+    init: Init = Init.RUN
+    assume: dict[str, object] = field(default_factory=dict)
+    init_args: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class EntrySpec:
+    """One caller-visible method."""
+
+    phase: Phase
+    requires: str | None
+    raises: tuple[str, ...] = ()
+
+
+def machine(
+    *,
+    state: dict[str, Kind],
+    invariants: dict[str, str] | None = None,
+    model: dict[str, object] | None = None,
+    ignore: tuple[str, ...] = (),
+    init: Init = Init.RUN,
+    assume: dict[str, object] | None = None,
+    init_args: dict[str, object] | None = None,
+) -> Callable[[type[T]], type[T]]:
+    """Mark a class as a state machine."""
+    spec = MachineSpec(dict(state), dict(invariants or {}), dict(model or {}), ignore,
+                       init, dict(assume or {}), dict(init_args or {}))
+
+    def mark(cls: type[T]) -> type[T]:
+        setattr(cls, MACHINE_ATTR, spec)
+        return cls
+
+    return mark
+
+
+def entry(phase: Phase = Phase.CALL, requires: str | None = None,
+          raises: tuple[str, ...] = ()) -> Callable[[T], T]:
+    """Mark a method the caller invokes."""
+    spec = EntrySpec(phase, requires, raises)
+
+    def mark(fn: T) -> T:
+        setattr(fn, ENTRY_ATTR, spec)
+        return fn
+
+    return mark
+
+
+def opaque(*returns: object) -> Callable[[T], T]:
+    """Model a method as a black box returning one of *returns*, without effects."""
+
+    def mark(fn: T) -> T:
+        setattr(fn, OPAQUE_ATTR, tuple(returns))
+        return fn
+
+    return mark
+```
+
+#### 8.2 Annotate a machine
+
+```python
+from <package_name>.core import tla
+
+
+@tla.machine(
+    state={"_stock": tla.Kind.INT, "_open": tla.Kind.BOOL, "_res": tla.Kind.HANDLE},
+    model={"alloc": ("Alloc", tla.Kind.HANDLE), "release": "Release",
+           "self._res.close": "Close"},
+    ignore=("log.",),
+    invariants={"NoNegative": "self._stock >= 0"},
+)
+class Inventory:
+    def __init__(self):
+        self._stock = 0
+        self._open = False
+        self._res = None
+
+    @tla.entry(tla.Phase.SETUP)
+    def start(self):
+        self._open = True
+        return True
+
+    @tla.entry(requires="self._open")
+    def add(self):
+        self._stock += 1
+
+    @tla.entry(requires="self._open")
+    def take(self):
+        if self._stock > 0:
+            self._stock -= 1
+
+    @tla.entry(requires="self._open")
+    def acquire(self):
+        self._res = alloc()
+
+    @tla.entry(requires="self._open")
+    def close_res(self):
+        self._res.close()
+```
+
+Rules:
+
+- `state` lists **only** the fields the model tracks; everything else is abstracted away.
+- `model` maps a dotted call text to a `Syscalls.tla` operator, or to
+  `(operator, Kind)` when the result is typed (a handle, an int, a bool). A method
+  call's receiver is passed as the operator's first argument when it is a modeled
+  value (a state field or local); module receivers such as `subprocess` are not.
+- `ignore` lists call-prefixes with no modeled effect (logging, clocks, metrics).
+- `@tla.entry(Phase.SETUP)` runs once from `Init`; each `@tla.entry()` becomes a
+  `Call_<method>` action of `Next`. `requires` is a Python expression over `self`
+  fields and becomes the action guard.
+- `@tla.opaque(*returns)` models a method as a choice over *returns* with no effects.
+- A call that is neither modeled, ignored, opaque, nor a method of the class is an
+  extraction error with `file:line`; model it or ignore it explicitly.
+
+#### 8.3 `formal/tla/Syscalls.tla`
+
+Every modeled call's outcomes. Each operator takes the world `w` and two
+continuations: `Ok(w2, v)` (returned `v`) and `Raise(w2, e)` (raised exception class
+`e`). A disjunction of continuations is a nondeterministic outcome.
+
+```tla
+---------------------------- MODULE Syscalls ----------------------------
+(* Hand-written outcome model for the calls tools/tla_extract.py maps.     *)
+(*                                                                         *)
+(* Ok(w2, v)     the call returned v                                        *)
+(* Raise(w2, e)  the call raised exception class e                         *)
+(* A disjunction of continuations is a nondeterministic outcome.           *)
+(*                                                                         *)
+(* Soundness claim (assumed, not checked): for each mapped call the real   *)
+(* outcomes are a subset of the disjuncts here. A missing outcome makes    *)
+(* the model unsound.                                                      *)
+EXTENDS Naturals
+
+CONSTANT MaxHandles
+
+\* Python falsy values as the extractor spells them.
+Truthy(v) == v \notin {"None", "", "0", "FALSE"}
+
+\* alloc(): a fresh resource id, or None when the pool is exhausted.
+Alloc(w, Ok(_, _), Raise(_, _)) ==
+    \/ Ok(w, 0)
+    \/ \E h \in 1..MaxHandles : Ok(w, h)
+
+\* release(h): never fails.
+Release(w, h, Ok(_, _), Raise(_, _)) ==
+    Ok(w, "None")
+
+\* close(h): EBADF when the handle was never allocated.
+Close(w, h, Ok(_, _), Raise(_, _)) ==
+    \/ Ok(w, "None")
+    \/ Raise(w, "OSError")
+=============================================================================
+```
+
+Rules:
+
+- Enumerate **every** real outcome: success and each error class the call can raise.
+- Write down every abstraction in a comment (what is assumed, what is pruned).
+- Handles are ints, `0` is None; other values are strings (`"None"`, `""` for EOF).
+- If the model needs a bound used by an operator, declare the `CONSTANT` in
+  `Syscalls.tla` too (the cfg assigns it once, by name).
+
+#### 8.4 Install TLC
+
+```bash
+mkdir -p formal/tla
+curl -L -o formal/tla/tla2tools.jar \
+  https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+java -version   # Java 11+ required
+```
+
+`formal/tla/tla2tools.jar` is gitignored. `tools/tla_extract.py` also finds a jar
+via `$TLA_JAR`, `~/fuzzing/vendoring/tla/` or `~/.cache/tla2tools/`.
+
+#### 8.5 Run
+
+```bash
+# list the machines registered in tools/tla_extract.py
+python tools/tla_extract.py --list
+
+# write the model + cfg into formal/tla/_out/<machine>/
+python tools/tla_extract.py <machine>
+
+# write and check every invariant (and temporal property) with TLC
+python tools/tla_extract.py <machine> --check --workers 4
+
+# tighter or wider bounds (the state space must stay finite)
+python tools/tla_extract.py <machine> --check --max-calls 4 --max-int 3 --max-handles 3
+```
+
+Exit codes: **0** verified, **1** invariant/property violated, **2** no verdict.
+A run that finds 0 states, a TLC parse error or a timeout is a no-verdict, never a
+pass: `run_spec` only reports "completed" after a clean finish over at least one
+state. Never "fix" a violation by widening a bound until it disappears.
+
+#### 8.6 From counterexample to regression test
+
+TLC prints the shortest trace for each violated invariant and `--check` keeps
+checking the remaining invariants after a failure. For each counterexample:
+
+1. Decide whether the model or the code is wrong.
+2. If the code is wrong: fix it, then add the trace as a pytest regression test
+   (`test_regression_<brief_description>`) before re-running `--check`.
+3. If the model is wrong: fix `Syscalls.tla` (a missing outcome) or the spec, and say
+   why in the commit message. Never weaken an invariant without an argument.
+
+#### 8.7 Invariants and liveness
+
+The extractor emits these invariants for every model:
+
+| Invariant | Meaning |
+|---|---|
+| `NoHang` | no call got stuck (`"Hang"`) |
+| `NoUncaught` | no exception escaped an entry |
+| `RecursionBound` | inlining stayed under its bound (`"Overflow"`) |
+| `LoopBound` | no while-loop needed more unrolled iterations |
+| `TypeOK` | every field stayed in its kind's domain |
+
+Add project invariants in `@tla.machine(invariants={...})`, as Python expressions
+over `self` fields: mutual exclusion, no double free, no use-after-close, queue
+bounds, no lost wakeup, monotone counters. Liveness properties use `LIVENESS`
+(name -> `(p, q)` read as `p ~> q`) and `FAIR` (entries taken with weak fairness),
+as class attributes or module-level in the machine's module:
+
+```python
+class Worker:
+    LIVENESS = {"EventuallyDone": ("TRUE", "self._done")}
+    FAIR = ("run",)
+```
+
+#### 8.8 When formal verification is required
+
+It is required for stateful behavior: concurrency, locks and queues, process and
+file lifecycles, protocols, retries and timeouts, resource pools, crash/restart
+paths. Pure functions are exempt (say `exempt: pure function` in the commit
+message rather than skipping silently). A bug fixed without asking *"why didn't
+the model find this?"* is an unfinished fix.
+
+---
+
+### Step 9 — README.md
 
 ```markdown
 **<package_name>** — One-line description.
@@ -495,6 +815,10 @@ lizard src/ --CCN=15
 
 # track API impact (impactguard analyzes how staged changes affect public API)
 impactguard-check-staged
+
+# formal verification: extract a TLA+ model and check it with TLC
+python tools/tla_extract.py --list
+python tools/tla_extract.py <machine> --check
 ```
 
 ```
@@ -507,7 +831,7 @@ mcp-name: io.github.<github_username>/<package_name>
 
 ---
 
-### Step 9 — CHANGELOG.md
+### Step 10 — CHANGELOG.md
 
 ```markdown
 # Changelog
@@ -525,7 +849,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-### Step 10 — LICENSE
+### Step 11 — LICENSE
 
 Choose an appropriate license. Default: MIT
 
@@ -555,7 +879,7 @@ SOFTWARE.
 
 ---
 
-### Step 11 — .gitignore
+### Step 12 — .gitignore
 
 ```gitignore
 __pycache__/
@@ -584,11 +908,17 @@ htmlcov/
 *.swp
 *.swo
 .hypothesis/
+
+# formal verification (TLC output and the downloaded checker)
+formal/tla/_out/
+formal/tla/tla2tools.jar
+formal/tla/**/states/
+*.TTrace_*.tla
 ```
 
 ---
 
-### Step 12 — Pre-commit Hooks
+### Step 13 — Pre-commit Hooks
 
 **`.pre-commit-config.yaml`:**
 
@@ -684,7 +1014,7 @@ If any hook fails, fix before committing.
 
 ---
 
-### Step 13 — GitHub Actions CI
+### Step 14 — GitHub Actions CI
 
 **Write `.github/workflows/ci.yml` with the content below:**
 
@@ -765,6 +1095,38 @@ jobs:
       - name: Run impactguard (API impact analysis)
         run: impactguard extract src/ --output /dev/null
 
+  formal:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Java (TLC)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install dependencies
+        run: pip install -e .
+
+      - name: Fetch TLC
+        run: |
+          mkdir -p formal/tla
+          curl -L -o formal/tla/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+
+      - name: Check every TLA+ machine
+        run: |
+          for m in $(python tools/tla_extract.py --list | awk '{print $1}'); do
+            python tools/tla_extract.py "$m" --check --workers 2
+          done
+
   build:
     runs-on: ubuntu-latest
 
@@ -787,7 +1149,7 @@ jobs:
 
 ---
 
-### Step 14 — PyPI Publish
+### Step 15 — PyPI Publish
 
 **Write `.github/workflows/pypi-publish.yml` with the content below:**
 
@@ -850,7 +1212,7 @@ jobs:
           password: ${{ secrets.PYPI_API_TOKEN }}
 ```
 
-### Step 15 — Create a Companion SKILL.md and install-skill.py
+### Step 16 — Create a Companion SKILL.md and install-skill.py
 
 **Apply this step ONLY if `<is_mcp_server>` is `true`.**
 **Write `scripts/install-skill.py` with the content below:**
@@ -952,7 +1314,7 @@ description: >
 
 ```
 
-### Step 16 — MCP Registry Publish
+### Step 17 — MCP Registry Publish
 
 **Apply this step ONLY if `<is_mcp_server>` is `true`.**
 **Update `pyproject.toml` with MCP server configuration:**
@@ -962,7 +1324,7 @@ description: >
 mcp = ["fastmcp"]
 ```
 
-Then proceed with Step 17.
+Then proceed with Step 18.
 
 **`server.json`:**
 ```json
@@ -1002,7 +1364,7 @@ Then proceed with Step 17.
 
 ```
 
-### Step 17 — Publish Python MCP Server
+### Step 18 — Publish Python MCP Server
 
 **Apply this step ONLY if `<is_mcp_server>` is `true`.**
 **Write `.github/workflows/mcp-publish.yml` with the content below:**
@@ -1038,7 +1400,7 @@ jobs:
 
 ---
 
-### Step 18 — Bumpversion Configuration
+### Step 19 — Bumpversion Configuration
 
 **`.bumpversion.cfg`:**
 
@@ -1064,7 +1426,7 @@ replace = "version": "{new_version}"
 
 ---
 
-### Step 19 — Release Script
+### Step 20 — Release Script
 
 Create `tools/release.sh` to automate version bumps, tagging, builds, and GitHub releases:
 
@@ -1115,7 +1477,7 @@ chmod +x tools/release.sh
 
 ---
 
-### Step 20 — Lint and Type Check
+### Step 21 — Lint and Type Check
 
 Run linters in order and fix every warning.
 
@@ -1153,7 +1515,7 @@ After fixing, re-run pytest to confirm nothing broke.
 
 ---
 
-### Step 21 — Git Init, Commit, Push
+### Step 22 — Git Init, Commit, Push
 
 ```bash
 cd <project_root>
@@ -1194,7 +1556,7 @@ Finish step with `gh repo edit <github_username>/<project_name> --add-topic <top
 
 ---
 
-### Step 22 — Verify Dependencies on PyPI
+### Step 23 — Verify Dependencies on PyPI
 
 Before finalizing, verify all dependencies in `pyproject.toml` exist on PyPI:
 
@@ -1354,7 +1716,7 @@ if __name__ == "__main__":
 
 ---
 
-### Step 23 - Quality Gates
+### Step 24 - Quality Gates
 
 Before declaring the project done, verify every item (Use TODOs):
 
@@ -1372,6 +1734,11 @@ Before declaring the project done, verify every item (Use TODOs):
 - [ ] `vulture --min-confidence 90 src/` exits cleanly (no unused code)
 - [ ] `lizard src/ --min-cyclomatic-complexity 10` exits cleanly (no excessive complexity)
 - [ ] `impactguard-check-staged` exits cleanly (no unexpected API impact)
+- [ ] `formal/` holds every formal-verification artifact (no `.tla`, `.cfg` or Lean files elsewhere)
+- [ ] `tools/tla_extract.py` present and `python tools/tla_extract.py --list` works
+- [ ] `python tools/tla_extract.py <machine> --check` exits 0 for every registered machine
+- [ ] Every counterexample was fixed (with a regression test) or documented with an argument in SPEC.md
+- [ ] `formal/tla/tla2tools.jar` and `formal/tla/_out/` are gitignored
 - [ ] `__version__ == "<version>"` in `__init__.py`
 - [ ] README.md present with install + usage example
 - [ ] `mcp-name` present in README.md (if `<is_mcp_server>` is true)
@@ -1393,12 +1760,12 @@ Before declaring the project done, verify every item (Use TODOs):
 - [ ] `AGENTS.md` present
 - [ ] `py.typed` marker file present
 - [ ] `git log` shows at least one commit
-- [ ] All dependencies verified on PyPI (Step 22)
-- [ ] Step 21 complete: gh repo created, git initialized, at least one commit exists, remote configured (SSH + HTTPS) and pushed
+- [ ] All dependencies verified on PyPI (Step 23)
+- [ ] Step 22 complete: gh repo created, git initialized, at least one commit exists, remote configured (SSH + HTTPS) and pushed
 
 ---
 
-### Step 24 — AGENTS.md
+### Step 25 — AGENTS.md
 
 Create `AGENTS.md` at the project root to document agent behaviors, commands, and workflows:
 
@@ -1421,6 +1788,8 @@ Create `AGENTS.md` at the project root to document agent behaviors, commands, an
 | `vulture --min-confidence 90 src/` | Dead/unused code detection |
 | `lizard src/ --min-cyclomatic-complexity 10` | Code complexity analysis |
 | `impactguard-check-staged` | API impact analysis for staged changes |
+| `python tools/tla_extract.py --list` | List TLA+ machines |
+| `python tools/tla_extract.py <machine> --check` | Extract a TLA+ model and check it with TLC |
 
 ## Development
 
@@ -1449,11 +1818,23 @@ lizard src/ --min-cyclomatic-complexity 10
 
 # track API impact
 impactguard-check-staged
+
+# formal verification (TLA+ extraction + TLC)
+python tools/tla_extract.py --list
+python tools/tla_extract.py <machine> --check
 ```
 
 ## Testing
 
 <brief description of testing approach>
+
+## Formal Verification
+
+All TLA+ specs live in `formal/tla/`; `tools/tla_extract.py` extracts a model from a
+`@tla.machine` class and checks it with TLC (`python tools/tla_extract.py <machine>
+--check`). Generated models and TLC state go to `formal/tla/_out/` (gitignored).
+Every counterexample becomes a regression test, every abstraction is documented in
+`formal/tla/Syscalls.tla`.
 
 ## Code Style
 
@@ -1541,6 +1922,30 @@ for proper package metadata.
 
 **Version management:** For production projects, consider using `hatch` or
 `setuptools-scm` for automatic version management.
+
+**Don't put formal verification outside `formal/`.** Specs, cfg files, generated
+models, Lean proofs and checker output all live under `formal/`; `tools/` holds the
+tooling that drives them (`tla_extract.py`), never the models themselves.
+
+**Don't hand-edit a generated `.tla`.** `formal/tla/_out/` is written by
+`tools/tla_extract.py` from the annotated class; fix the class or the emitter and
+regenerate. Hand-written specs go next to `Syscalls.tla`, not in `_out/`.
+
+**Don't trust a TLC run that found no states.** An empty Init, an undefined
+invariant or a parse error is a no-verdict (exit 2), never a pass. Read the exit code
+and the per-invariant report, not just the absence of a red trace.
+
+**Don't widen a bound to hide a violation.** If an invariant fails at
+`--max-int 3`, the model found a real reachable state; fix the code or argue why the
+bound is part of the model in SPEC.md.
+
+**Don't model only the happy path in `Syscalls.tla`.** Every real outcome (success
+and each error class) must be a disjunct, or the model is unsound: an invariant that
+holds on it may not hold for the code. Write the abstractions down beside the
+operators.
+
+**Don't skip the "why didn't the model find it?" question.** Every bug fix in
+modeled state gets that question answered before the fix is done.
 
 **Language:** Make sure the code and the main documentation is always in english.
 
